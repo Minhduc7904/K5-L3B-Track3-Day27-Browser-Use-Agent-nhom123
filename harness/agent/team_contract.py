@@ -138,7 +138,7 @@ def form_state(memory: Mapping[str, Any] | None) -> dict[str, Any]:
         return {"status": FORM_READY, "filled": {}, "required": []}
     return {
         "status": st.get("status") or FORM_READY,
-        "filled": dict(st.get("filled") or {}),
+        "filled": dict(st.get("filled")) if isinstance(st.get("filled"), Mapping) else {},
         "required": list(st.get("required") or []),
     }
 

@@ -183,12 +183,18 @@ def _stamp_tokens(lines: list[str], statuses: list[str], skip: set[str], *, need
 
 
 # ---------------------------------------------------------------- trích dữ kiện bền (Khay ví, ngăn kệ, tờ dặn, hồ sơ, quy chế)
-def _distill_wallet(memory: dict[str, Any], lines: list[str], step: int) -> None:
-    """Tài khoản nhận cọc & mức cọc chính thức (Khay ví). Bỏ dòng bảng Sổ giao dịch (tab) và số dư ví."""
+def _is_label_line(line: str) -> bool:
+    """Dòng nhãn kiểu `<dt>`/«Nhãn: giá trị» — loại câu văn dài (thông báo lỗi, lời dặn) nhắc tới số tiền."""
+    head = line.split(":", 1)[0] if ":" in line else line
+    return len(head) <= 48 and not re.search(r"[.!?;]\s", head)
+
+
+def _distill_wallet(memory: dict[str, Any], lines: list[str], step: int, notices: set[str]) -> None:
+    """Tài khoản nhận cọc & mức cọc chính thức (Khay ví). Bỏ bảng Sổ giao dịch (tab), số dư ví và các câu alert/status."""
     amount_hit: tuple[int, str] | None = None
     for i, line in enumerate(lines):
         low = _cf(line)
-        if "\t" in line or not line:
+        if "\t" in line or not line or line in notices or not _is_label_line(line):
             continue
         if "tài khoản" in low and any(w in low for w in ("nhận", "thụ hưởng", "cọc")):
             m = _search_after_label(lines, i, _RECEIVER_RE)
@@ -467,7 +473,7 @@ def _update_form_state(
         if refilled or clean_again:
             st["status"] = FORM_READY
             st.pop("reason", None)
-        st["filled"] = sorted(refilled_names)
+        st["filled"] = {n: "refilled" for n in sorted(refilled_names)}
     elif controls:
         st["required"] = names
     memory[FORM_STATE] = st
@@ -519,7 +525,8 @@ def update_memory(
     lines = _lines(text)
 
     _adopt_resume_facts(memory)
-    _distill_wallet(memory, lines, step)
+    notices = {str(x).strip() for x in list(snapshot.get("alerts") or []) + list(snapshot.get("statuses") or [])}
+    _distill_wallet(memory, [ln for ln in lines], step, notices)
     _distill_shelf_digit(memory, lines, step)
     _distill_request(memory, text, step)
     _distill_dossier(memory, lines, step)
