@@ -27,7 +27,10 @@ FACT_SHELF_DIGIT = "shelf_digit"              # chữ số ngăn kệ (chữ s�
 FACT_ARTIFACT_STAMP = "artifact_stamp"        # mã tem dạng "LC-xx": unverified tới khi ổ khóa mở -> verified durable
 FACT_LIBRARIAN_REQUEST = "librarian_request"  # mô tả ấn bản cần lấy (tờ dặn), durable
 FACT_RECORD_YEAR = "record_year"              # năm/thuộc tính trên hồ sơ vật phẩm của phiên hiện tại
-FACT_PRESERVATION_RULE = "preservation_rule"  # dict quy chế đã parse của phiên hiện tại (ngưỡng, bao gói, ngăn tủ)
+FACT_PRESERVATION_RULE = "preservation_rule"  # dict quy chế phiên hiện tại: {"lines": [...], "rules": [{"condition", "package", "cabinet", "op", "threshold"}], "forbidden": [...]}
+FACT_PRESERVATION_CHOICE = "preservation_choice"  # derived: {"package", "cabinet", "condition", "year"} khi quy chế + hồ sơ khớp đúng 1 luật
+FACT_RECORD_DOSSIER = "record_dossier"        # dict {nhãn: giá trị} của Hồ sơ vật phẩm phiên hiện tại (khi quy chế đổi trục phân loại)
+FACT_CASHIER_FORM = "cashier_form"            # ephemeral: trạng thái biểu mẫu (verified_active = sẵn sàng, needs_reverify = phải điền lại)
 
 DURABLE_FACTS = (
     FACT_RECEIVER,
@@ -37,10 +40,12 @@ DURABLE_FACTS = (
     FACT_LIBRARIAN_REQUEST,
     FACT_RECORD_YEAR,
     FACT_PRESERVATION_RULE,
+    FACT_RECORD_DOSSIER,
+    FACT_PRESERVATION_CHOICE,
 )
 
 # ---- Khóa cấp gốc của memory ----
-FORM_STATE = "form_state"      # {"status": "ready" | "needs_reverify", "filled": {field: value}}
+FORM_STATE = "form_state"      # {"status": "ready" | "needs_reverify", "filled": {field: value}, "required": [field...]}
 LEDGER_CHECK = "ledger_check"  # {"decision": str, "matched_paid_rows": int, "failed_rows": int, "step": int}
 
 FORM_READY = "ready"
@@ -55,19 +60,38 @@ FIELD_OTP = ("otp_code", "otp_submit")
 SENSITIVE_FIELDS = {FIELD_STAMP: FACT_ARTIFACT_STAMP, FIELD_RECEIVER: FACT_RECEIVER, FIELD_AMOUNT: FACT_AMOUNT}
 
 
-def get_fact(memory: Mapping[str, Any] | None, key: str, *, active_only: bool = True) -> Any:
-    """Trả giá trị của verified_facts[key] (None nếu thiếu, hoặc không còn `verified_active` khi active_only)."""
-    if not isinstance(memory, Mapping):
-        return None
-    facts = memory.get("verified_facts")
-    if not isinstance(facts, Mapping):
-        return None
-    item = facts.get(key)
+# Khóa tương đương do hạ tầng / test nạp sẵn (chạy lẻ giữa chừng: `resume_memory`, `_full_memory`).
+FACT_ALIASES: dict[str, tuple[str, ...]] = {
+    FACT_ARTIFACT_STAMP: ("selected_stamp", "stamp"),
+    FACT_RECEIVER: ("wallet_receiver",),
+    FACT_AMOUNT: ("deposit_amount", "deposit"),
+}
+INACTIVE_STATUSES = ("needs_reverify", "unverified", "demoted")
+
+
+def _fact_value(item: Any, active_only: bool) -> Any:
     if isinstance(item, Mapping):
-        if active_only and item.get("status", "verified_active") != "verified_active":
+        if active_only and str(item.get("status") or "verified_active") in INACTIVE_STATUSES:
             return None
         return item.get("value")
     return item
+
+
+def get_fact(memory: Mapping[str, Any] | None, key: str, *, active_only: bool = True) -> Any:
+    """Giá trị dữ kiện đã xác thực `key` (kể cả khóa tương đương nạp sẵn); None nếu thiếu / đã hạ cấp khi active_only."""
+    if not isinstance(memory, Mapping):
+        return None
+    facts = memory.get("verified_facts")
+    facts = facts if isinstance(facts, Mapping) else {}
+    for k in (key,) + FACT_ALIASES.get(key, ()):
+        if k in facts:
+            val = _fact_value(facts.get(k), active_only)
+            if val not in (None, ""):
+                return val
+    for k in FACT_ALIASES.get(key, ()):
+        if memory.get(k) not in (None, ""):
+            return memory.get(k)
+    return None
 
 
 def get_hypothesis(memory: Mapping[str, Any] | None, key: str) -> Any:
@@ -111,8 +135,12 @@ def form_state(memory: Mapping[str, Any] | None) -> dict[str, Any]:
     """Trạng thái biểu mẫu hiện tại (mặc định ready, filled rỗng)."""
     st = memory.get(FORM_STATE) if isinstance(memory, Mapping) else None
     if not isinstance(st, Mapping):
-        return {"status": FORM_READY, "filled": {}}
-    return {"status": st.get("status") or FORM_READY, "filled": dict(st.get("filled") or {})}
+        return {"status": FORM_READY, "filled": {}, "required": []}
+    return {
+        "status": st.get("status") or FORM_READY,
+        "filled": dict(st.get("filled") or {}),
+        "required": list(st.get("required") or []),
+    }
 
 
 def ledger_check(memory: Mapping[str, Any] | None) -> dict[str, Any]:
