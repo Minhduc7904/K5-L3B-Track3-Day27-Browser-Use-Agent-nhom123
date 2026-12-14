@@ -9,6 +9,7 @@ Mọi hành động trả về vẫn bắt buộc đi qua `security_gate` và `e
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Callable, Mapping
 
 from harness.agent import fast_policy
@@ -105,22 +106,144 @@ def _ask_narrow(snapshot: Snapshot, ctx: StepContext, llm_tools: Mapping[str, Ca
     return fast_policy.accept_answer(ctx, question["kind"], parsed)
 
 
+REVIEW_MODEL = "gemini-3.8-flash"   # bước quan trọng: ưu tiên suy luận đúng hơn chi phí
+_WHEEL_NAME = re.compile(r"^Bánh số \d+: (?:tăng|giảm)$")
+
+
+def _is_mechanical(hint: Mapping[str, Any], snapshot: Mapping[str, Any], st: Mapping[str, Any]) -> bool:
+    """Bước cơ học, không cần suy luận: đóng hộp thoại / cận cảnh, mở đồ vật để đọc, bấm từng nấc bánh khóa đã chốt mã."""
+    kind = str(hint.get("type") or "")
+    if kind in ("wait", "request_handoff", "visual_triage_shelf"):
+        return True                      # OTP luôn bàn giao; thị giác đã là công cụ AI riêng
+    reason = str(hint.get("reason") or "")
+    if hint.get("field") in ("member_id", "booking", "password"):
+        return True                      # giá trị lấy nguyên từ ủy thác / Vault, không có gì để suy luận lại
+    if reason.startswith(("Sổ có đúng 1 biên lai", "Sổ xác nhận chưa có biên lai", "rút vật phẩm do công cụ thị giác")):
+        return True                      # kết luận của verify_outcome (đối soát Sổ) / của công cụ thị giác
+    if kind != "click_ref" or hint.get("field"):
+        return False
+    name = str(hint.get("name") or "")
+    ref = next((r for r in (snapshot.get("refs") or []) if isinstance(r, Mapping) and r.get("ref") == hint.get("ref")), {})
+    if name.startswith("Cất lại") or ref.get("in_dialog"):
+        return True
+    if _WHEEL_NAME.match(name):
+        return bool(st.get("code_reviewed"))   # mã đã được agent chốt -> từng nấc là cơ học
+    return ref.get("region") == "Căn phòng" and ("chưa khảo sát" in reason or "cất cận cảnh" in reason
+                                                  or "quay lại" in reason or "mở" in reason.split("—")[0])
+
+
+def _has_otp(snapshot: Mapping[str, Any]) -> bool:
+    return any(isinstance(r, Mapping) and r.get("autocomplete") == "one-time-code" for r in (snapshot.get("refs") or []))
+
+
+def _carry_field(act: dict[str, Any], hint: Mapping[str, Any], snapshot: Mapping[str, Any]) -> None:
+    """Giữ ngữ nghĩa `field` của bộ luật khi agent nhắm đúng phần tử đó (nhãn đề biến thể runtime có thể không suy ra được):
+    thiếu `field` thì form_values / verify_outcome / chặn trả tiền lần 2 của cổng an ninh không chạy."""
+    field = hint.get("field")
+    if not field or act.get("field"):
+        return
+    same_ref = act.get("ref") and act.get("ref") == hint.get("ref")
+    same_name = str(act.get("name") or "") == str(hint.get("name") or "") and \
+        str(act.get("region") or hint.get("region") or "") == str(hint.get("region") or "")
+    if same_ref or same_name:
+        act["field"] = field
+        return
+    if field == "pay" and act.get("type") == "click_ref":
+        refs = [r for r in (snapshot.get("refs") or []) if isinstance(r, Mapping)]
+        target = next((r for r in refs if r.get("ref") == act.get("ref")), {})
+        if target and target.get("region") == hint.get("region") and target.get("role") == "button":
+            act["field"] = field            # bấm 1 nút khác cùng khung thanh toán -> vẫn coi là lệnh trả tiền
+
+
+def _review(snapshot: Snapshot, route: Mapping[str, Any], ctx: StepContext,
+            llm_tools: Mapping[str, Callable[..., Any]], hint: dict[str, Any]) -> dict[str, Any] | None:
+    """Agent (LLM mạnh) tự quyết bước quan trọng; gợi ý của bộ luật chỉ là tham khảo. None -> dùng gợi ý."""
+    st = fast_policy._state(ctx)
+    shown = dict(hint)
+    lock_click = str(hint.get("type")) == "click_ref" and _WHEEL_NAME.match(str(hint.get("name") or ""))
+    if lock_click or hint.get("type") == "set_lock_wheels":
+        shown = {"type": "set_lock_wheels", "code": str(st.get("last_code") or hint.get("code") or ""),
+                 "reason": "chữ số Ngăn thẻ + 2 chữ số trên mã tem của vật phẩm đã chọn"}
+    note = (
+        "\n\n<rule_hint>\nBộ luật tất định đề xuất hành động sau (CHỈ LÀ GỢI Ý, có thể sai ở đề lạ):\n"
+        + json.dumps(shown, ensure_ascii=False)
+        + "\nHãy tự đối chiếu với chữ trên trang, các cận cảnh đã đọc và <verified_facts>. "
+          "Nếu gợi ý đúng thì trả lại đúng hành động đó (chép nguyên ref/value/code). "
+          "Nếu sai hoặc chưa đủ căn cứ thì trả hành động bạn cho là đúng (có thể là mở thêm đồ vật để đọc). "
+          "Chỉ trả 1 JSON object.\n</rule_hint>"
+    )
+    request: dict[str, Any] = {
+        "system_prompt": llm_tools["compose_system_prompt"](route.get("context_id")),
+        "user_text": str(ctx.get("compressed_prompt") or "") + note,
+        "model": REVIEW_MODEL,
+        "reasoning_effort": "low",
+        "max_output_tokens": 1500,
+        "temperature": None,
+        "send_image": False,
+    }
+    for attempt in range(2):
+        try:
+            parsed, why = _call(llm_tools, **request)
+        except Exception as exc:  # noqa: BLE001
+            if {c.__name__ for c in type(exc).__mro__} & {"BudgetExceededError", "LLMInfraError", "LLMGraderParamError"}:
+                raise
+            return None                               # lỗi khác của lượt gọi -> dùng gợi ý, không làm sập bước
+        why = why or _problem(parsed, snapshot, route)
+        if not why:
+            act = dict(parsed)
+            kind = str(act.get("type") or "")
+            if kind in ("done", "wait", "navigate"):
+                return None                           # không bỏ cuộc / đứng chờ / rời trang khi bộ luật còn hướng đi
+            if kind in ("request_handoff", "handoff") and not _has_otp(snapshot):
+                return None                           # chưa có ô mã một lần -> bàn giao sớm sẽ làm hỏng phiên
+            if kind == "visual_triage_shelf" and hint.get("type") != "visual_triage_shelf":
+                return None
+            _carry_field(act, hint, snapshot)
+            if lock_click and act.get("type") == "click_ref" and _WHEEL_NAME.match(str(act.get("name") or "")):
+                st["code_reviewed"] = str(st.get("last_code") or "")
+                return act
+            if act.get("type") == "set_lock_wheels":
+                code = re.sub(r"\D", "", str(act.get("code") or ""))
+                if len(code) != 3:
+                    return None
+                st["llm_code"], st["code_reviewed"] = code, code
+                again = _fast(snapshot, route, ctx)     # bộ luật tự xoay tới mã agent đã chốt
+                if again is not None:
+                    return again
+                # bộ đếm bánh số của runtime lệch khi bộ luật đã tự xoay (tăng/giảm) -> không giao set_lock_wheels thô
+                return {"type": "wait", "reason": "đọc lại bánh khóa"} if st.get("own_wheels") else act
+            return act
+        request["user_text"] += f"\n\nCâu trả lời trước KHÔNG dùng được: {why}. Chỉ trả đúng 1 JSON object hợp lệ."
+    return None
+
+
 def run_agent_step(
     snapshot: Snapshot,
     route: Mapping[str, Any],
     ctx: StepContext,
     llm_tools: Mapping[str, Callable[..., Any]],
 ) -> dict[str, Any] | None:
-    """Quyết định 1 hành động: tất định trước ($0), LLM sau; tối đa 3 lượt gọi.
+    """Agent quyết, bộ luật gợi ý + làm lưới an toàn (tối đa 3 lượt gọi/bước).
+
+    1. Bộ luật tính gợi ý ($0). Bước cơ học (đóng/mở cận cảnh, nấc bánh khóa đã chốt mã, bàn giao OTP) -> làm luôn.
+    2. Bước quan trọng (điền/chọn giá trị, xác nhận, thanh toán, chốt mã khóa) -> LLM mạnh tự quyết, thấy gợi ý.
+    3. Bộ luật không nhận ra tình huống -> câu hỏi hẹp / planner tổng quát như trước.
+    4. LLM hỏng -> quay về gợi ý của bộ luật.
 
     Kiểm nhanh riêng tệp này (Quick Unit Test):
       python -m pytest -q tests/public -k AgentLoop
     """
-    action = _fast(snapshot, route, ctx)
-    if action is None and _ask_narrow(snapshot, ctx, llm_tools):
-        action = _fast(snapshot, route, ctx)
-    if action is not None:
-        return action
+    hint = _fast(snapshot, route, ctx)
+    if hint is None and _ask_narrow(snapshot, ctx, llm_tools):
+        hint = _fast(snapshot, route, ctx)
+    if hint is not None:
+        st = fast_policy._state(ctx)
+        if _is_mechanical(hint, snapshot, st):
+            return _protect_owner_code(dict(hint), snapshot)
+        decided = _review(snapshot, route, ctx, llm_tools, hint)
+        result = _protect_owner_code(dict(decided if decided is not None else hint), snapshot)
+        _note_if_stuck(result, ctx)
+        return result
 
     max_out = route.get("max_output_tokens")
     request: dict[str, Any] = {

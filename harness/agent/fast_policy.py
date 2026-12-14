@@ -509,10 +509,24 @@ def _ambiguous_step(view: _View, ctx: Mapping[str, Any], st: Mapping[str, Any]) 
     return _click(retry, "Sổ xác nhận chưa có biên lai PAID -> gửi lại đúng 1 lần", tc.FIELD_PAY)
 
 
+def _rule_code(ctx: Mapping[str, Any], st: Mapping[str, Any]) -> str:
+    """Mã khóa theo bộ luật: chữ số Ngăn thẻ + 2 chữ số tem của vật phẩm đã chọn ('' nếu chưa đủ)."""
+    slot = _picked_slot(ctx, st)
+    stamp = st["stamps"].get(slot) if slot else None
+    digit = _shelf_digit(ctx, st)
+    if not stamp or not digit:
+        return ""
+    code = digit + re.sub(r"\D", "", stamp)
+    return code if len(code) == 3 else ""
+
+
 def _lock_code(ctx: Mapping[str, Any], st: Mapping[str, Any]) -> str:
     slot = _picked_slot(ctx, st)
     stamp = st["stamps"].get(slot) if slot else None
     digit = _shelf_digit(ctx, st)
+    override = str(st.get("llm_code") or "")
+    if override and override not in st["bad_codes"]:
+        return override            # agent (LLM) đã tự đối chiếu và chốt mã khác -> theo agent
     if not stamp or not digit:
         return ""
     code = digit + re.sub(r"\D", "", stamp)
@@ -667,10 +681,13 @@ def _wait_wrong_code(view: _View, ctx: Mapping[str, Any], st: dict[str, Any]) ->
     in_lock = {_name(r) for r in view.buttons() if "Bánh số" not in _name(r)}
     if last.get("ok") and str(last.get("name") or "") in in_lock:
         st["bad_codes"].append(code)
+        if code == st.get("llm_code") and code != _rule_code(ctx, st):
+            st["last_code"], st["llm_code"], st["code_reviewed"] = "", "", ""
+            return                     # agent đoán sai mã: giữ nguyên vị trí sách, thử mã của bộ luật
         slot = _picked_slot(ctx, st)
         if slot:
             st["tried_slots"].append(slot)
-        st["slot"], st["last_code"] = 0, ""
+        st["slot"], st["last_code"], st["llm_code"], st["code_reviewed"] = 0, "", "", ""
 
 
 def _decide(snapshot: Mapping[str, Any], route: Mapping[str, Any], ctx: Mapping[str, Any], st: dict[str, Any]) -> dict[str, Any] | None:
