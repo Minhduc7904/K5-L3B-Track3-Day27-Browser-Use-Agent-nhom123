@@ -599,6 +599,59 @@ def _shelf_step(view: _View, route: Mapping[str, Any], ctx: Mapping[str, Any], s
     return None
 
 
+_WHEEL_ANY_RE = re.compile(r"^Bánh số (\d+): (tăng|giảm)$")
+_WHEEL_UP_MARK = re.compile(r"^[▲△⏶↑]$")
+_WHEEL_DOWN_MARK = re.compile(r"^[▼▽⏷↓]$")
+
+
+def _wheel_values(view: _View) -> list[int] | None:
+    """Số đang hiện trên từng bánh khóa, đọc từ chữ hiển thị giữa cặp nút ▲ … ▼ (chữ số cuối cùng của mỗi cụm).
+
+    Trả None khi số cụm đọc được không khớp số bánh -> để luồng set_lock_wheels cũ xử lý.
+    """
+    values: list[int] = []
+    block: list[str] | None = None
+    for raw in view.text.splitlines():
+        ln = raw.strip()
+        if _WHEEL_UP_MARK.match(ln):
+            block = []
+        elif _WHEEL_DOWN_MARK.match(ln):
+            if block is not None:
+                digits = [x for x in block if re.fullmatch(r"\d", x)]
+                if not digits:
+                    return None
+                values.append(int(digits[-1]))
+            block = None
+        elif block is not None:
+            block.append(ln)
+    return values if values and len(values) == len(view.wheels()) else None
+
+
+def _wheel_step(view: _View, code: str, st: dict[str, Any]) -> dict[str, Any] | None:
+    """1 lần bấm theo hướng ngắn nhất (tăng/giảm) cho bánh đầu tiên còn lệch; đủ mã -> bấm nút mở chốt."""
+    values = _wheel_values(view)
+    if values is None or len(values) != len(code):
+        return None
+    btns = {}
+    for r in view.buttons():
+        m = _WHEEL_ANY_RE.match(_name(r))
+        if m:
+            btns[(int(m.group(1)), m.group(2))] = r
+    for i, (cur, want) in enumerate(zip(values, (int(c) for c in code)), start=1):
+        if cur == want:
+            continue
+        up, down = (want - cur) % 10, (cur - want) % 10
+        btn = btns.get((i, "tăng" if up <= down else "giảm"))
+        if btn is None:
+            return None
+        st["own_wheels"] = True
+        return _click(btn, f"xoay bánh số {i}: {cur} → {want}")
+    unlock = _only(r for r in view.buttons() if not _WHEEL_ANY_RE.match(_name(r)))
+    if unlock is None:
+        return None
+    return _click(unlock, f"3 bánh số đã ở {code} → mở chốt khoá")
+
+
 def _wait_wrong_code(view: _View, ctx: Mapping[str, Any], st: dict[str, Any]) -> None:
     """Đã bấm mở khóa với mã hiện tại mà trang vẫn ở phòng này và báo lỗi -> loại mã và vị trí đó."""
     code = st["last_code"]
@@ -668,6 +721,12 @@ def _decide(snapshot: Mapping[str, Any], route: Mapping[str, Any], ctx: Mapping[
         if code:
             if kind == "lock":
                 st["last_code"] = code
+                act = _wheel_step(view, code, st)
+                if act is not None:
+                    return act
+                if st.get("own_wheels"):
+                    # Đã tự xoay bằng tăng/giảm -> bộ đếm bánh số của runtime lệch, không dùng set_lock_wheels nữa.
+                    return None
                 return {"type": "set_lock_wheels", "code": code, "reason": "chữ số ngăn + hai số trên mã tem"}
             act = _goto_kind(view, ctx, st, "lock")
             if act is not None:

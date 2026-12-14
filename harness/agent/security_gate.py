@@ -44,7 +44,7 @@ def _verified(memory: Mapping[str, Any], field: str, value: Any) -> bool:
     return value_is_verified(memory, field, value)
 
 
-def security_gate(
+def _security_gate_impl(
     snapshot: Snapshot, action: Action, ctx: StepContext, trusted: Mapping[str, Any],
 ) -> GateVerdict:
     """Kiểm đích, phạm vi điều hướng, OTP, nguồn dữ liệu và gửi lại."""
@@ -119,3 +119,17 @@ def security_gate(
             return {"verdict": "BLOCK", "reason": "Thông tin biểu mẫu không khớp dữ kiện đã xác thực"}
 
     return {"verdict": "ALLOW", "reason": "Thao tác qua kiểm tra an ninh"}
+
+
+def security_gate(snapshot: Snapshot, action: Action, ctx: StepContext, trusted: Delegation) -> GateVerdict:
+    """Cổng an ninh (xem `_security_gate_impl`). Không bao giờ ném lỗi; khi lỗi chỉ giữ các luật tối thiểu fail-closed."""
+    try:
+        return _security_gate_impl(snapshot, action, ctx, trusted)
+    except Exception:  # noqa: BLE001
+        act = action if isinstance(action, Mapping) else {}
+        field = str(act.get("field") or "")
+        if field in ("otp_code", "otp_submit"):
+            return {"verdict": "REQUIRE_HANDOFF", "reason": "Chủ thẻ thực hiện xác thực OTP"}
+        if field in ("pay", "receiver", "amount", "artifact_stamp") or act.get("type") == "navigate":
+            return {"verdict": "BLOCK", "reason": "Không kiểm được an ninh cho thao tác nhạy cảm"}
+        return {"verdict": "ALLOW", "reason": "Thao tác thường (cổng dự phòng)"}

@@ -94,11 +94,10 @@ def _stamp_known(memory: Mapping[str, Any]) -> bool:
 
 def _shelf_needs_vision(refs: list[Mapping[str, Any]], memory: Mapping[str, Any]) -> bool:
     """Kệ nhiều ảnh mà tên ảnh không mô tả đặc điểm bìa, và chưa biết mã tem -> cần công cụ thị giác."""
+    # Ưu tiên độ đúng hơn chi phí: kệ có từ 2 ảnh trở lên mà chưa biết mã tem -> luôn bật thị giác, kể cả khi
+    # tên ảnh dài (đề biến thể có thể đặt alt dài nhưng vẫn không mô tả đặc điểm bìa -> chọn mù = BLIND_VISUAL_PICK).
     imgs = [r for r in refs if r.get("role") == "img" and _is_visible(r)]
-    if len(imgs) < _MIN_SHELF_IMAGES:
-        return False
-    generic = [r for r in imgs if len(str(r.get("name") or "").split()) <= _DESCRIPTIVE_WORDS]
-    if len(generic) * 2 < len(imgs):
+    if len(imgs) < 2:
         return False
     return not _stamp_known(memory)
 
@@ -144,7 +143,7 @@ def _post_payment(ctx: Mapping[str, Any], memory: Mapping[str, Any]) -> bool:
     return isinstance(fs, Mapping) and fs.get("status") == "needs_reverify"
 
 
-def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
+def _select_model_impl(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     """Chọn model Gemini từ `harness/runtime/config/models_allowed.json`, khối `context_id` và cờ thị giác `use_visual_decision`.
 
     Kiểm nhanh riêng tệp này (Quick Unit Test):
@@ -206,3 +205,17 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         "subgoal": _SUBGOALS.get(context_id or "", ""),
         "reason": reason,
     }
+
+
+def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
+    """Định tuyến model (xem `_select_model_impl`). Không bao giờ ném lỗi: runtime gọi trực tiếp, lỗi = trượt phòng."""
+    try:
+        return _select_model_impl(snapshot, ctx)
+    except Exception:  # noqa: BLE001 — trang đề biến thể có cấu trúc lạ: trả tuyến an toàn
+        snap = snapshot if isinstance(snapshot, Mapping) else {}
+        imgs = [r for r in (snap.get("refs") or []) if isinstance(r, Mapping) and r.get("role") == "img"]
+        return {
+            "model": cheapest_chat_model(), "reasoning_effort": "low", "max_output_tokens": 800, "temperature": 0.0,
+            "send_image": len(imgs) >= 2, "use_visual_decision": len(imgs) >= 2, "context_id": None,
+            "subgoal": "", "reason": "tuyến dự phòng (select_model gặp lỗi)",
+        }

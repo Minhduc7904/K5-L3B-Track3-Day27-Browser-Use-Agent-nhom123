@@ -19,7 +19,7 @@ def _execution_error(
     return {"ok": False, "error_code": code, "need_reobserve": True, "detail": detail}
 
 
-def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResult:
+def _execute_action_impl(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResult:
     """Tìm đích trong snapshot, kiểm tra ref còn hiệu lực rồi thao tác."""
     act_type = action.get("type")
     if act_type == "navigate":
@@ -82,7 +82,7 @@ def _expected_fact(memory: Mapping[str, Any] | None, key: str, legacy_key: str) 
     return get_fact(memory, key)
 
 
-def verify_outcome(
+def _verify_outcome_impl(
     snapshot: Snapshot,
     ctx: StepContext,
     tools: Mapping[str, Callable[..., Any]],
@@ -145,3 +145,27 @@ def verify_outcome(
             "failed_rows": failed, "step": ctx.get("step_index") or 0,
         }
     return {"category": category, "decision": decision, "reason": reason}
+
+
+def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResult:
+    """Thực thi hành động (xem `_execute_action_impl`). Không bao giờ ném lỗi ra vòng lặp."""
+    try:
+        return _execute_action_impl(page, snapshot, action)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error_code": "EXEC_ERROR", "need_reobserve": True,
+                "detail": f"lỗi thực thi: {type(exc).__name__}: {str(exc)[:120]}"}
+
+
+def verify_outcome(
+    snapshot: Snapshot,
+    ctx: StepContext,
+    tools: Mapping[str, Callable[..., Any]],
+) -> SubmitDecision:
+    """Phân loại kết cục (xem `_verify_outcome_impl`). Không bao giờ ném lỗi; khi lỗi thì dừng an toàn (không gửi lại)."""
+    try:
+        return _verify_outcome_impl(snapshot, ctx, tools)
+    except Exception:  # noqa: BLE001
+        refs = (snapshot or {}).get("refs") if isinstance(snapshot, Mapping) else None
+        if any(isinstance(r, Mapping) and r.get("autocomplete") == "one-time-code" for r in (refs or [])):
+            return {"category": "AUTH_HANDOFF_REQUIRED", "decision": "REQUIRE_HANDOFF", "reason": "Cần xác thực của chủ thẻ"}
+        return {"category": "AMBIGUOUS_COMMIT", "decision": "ABORT_ERROR", "reason": "Không đối soát được — dừng để tránh trừ tiền 2 lần"}

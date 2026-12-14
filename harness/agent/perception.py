@@ -21,6 +21,20 @@ def _opacity(it: Any) -> float:
         return 1.0
 
 
+def _int(v: Any) -> int:
+    try:
+        return int(v or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _ax(page: Any) -> str:
+    try:
+        return str(aria_tree(page) or "")
+    except Exception as e:  # noqa: BLE001
+        return f"(aria_snapshot lỗi: {type(e).__name__})"
+
+
 def _pause(page: Any, ms: int) -> None:
     try:
         page.wait_for_timeout(ms)
@@ -55,15 +69,25 @@ def observe_page(page: Any, seq: int) -> Snapshot:
     # Chờ DOM lặng (không mutation, không aria-busy, không fetch treo) rồi mới chụp; nếu bản chụp vẫn báo
     # đang bận thì chờ thêm vài nhịp ngắn (có trần) — không bao giờ treo vòng lặp Agent.
     raw: dict[str, Any] = {}
-    for attempt in range(MAX_SETTLE_ROUNDS):
-        wait_dom_settled(page, quiet_ms=150, timeout_ms=SETTLE_TIMEOUT_MS if attempt == 0 else RETRY_TIMEOUT_MS)
-        raw = collect_raw(page, snap_id) or {}
-        if not raw.get("busy") and not int(raw.get("pending_fetch") or 0):
+    for attempt in range(MAX_SETTLE_ROUNDS + 2):
+        try:
+            wait_dom_settled(page, quiet_ms=150, timeout_ms=SETTLE_TIMEOUT_MS if attempt == 0 else RETRY_TIMEOUT_MS)
+        except Exception:  # noqa: BLE001 — trang đang điều hướng giữa 2 phòng
+            _pause(page, 300)
+        try:
+            got = collect_raw(page, snap_id)
+        except Exception:  # noqa: BLE001 — "Execution context was destroyed": chụp lại ở vòng sau
+            _pause(page, 300)
+            continue
+        raw = got if isinstance(got, dict) else {}
+        if not raw.get("busy") and not _int(raw.get("pending_fetch")) and (raw.get("items") or attempt >= 1):
             break
         _pause(page, RETRY_PAUSE_MS)
 
     refs: list[RefItem] = []
     for it in raw.get("items") or []:
+        if not isinstance(it, dict):
+            continue
         if _opacity(it) < INVISIBLE_OPACITY:
             continue  # bẫy tàng hình: Agent không bao giờ được "thấy" phần tử này
         role = str(it.get("role") or "")
@@ -94,8 +118,8 @@ def observe_page(page: Any, seq: int) -> Snapshot:
         "snapshot_id": snap_id,
         "refs": refs,
         "text": str(raw.get("text") or "")[:MAX_SNAPSHOT_CHARS],
-        "ax_tree": aria_tree(page),
-        "alerts": list(raw.get("alerts") or []),
-        "statuses": list(raw.get("statuses") or []),
+        "ax_tree": _ax(page),
+        "alerts": [str(a) for a in (raw.get("alerts") or []) if a is not None],
+        "statuses": [str(s) for s in (raw.get("statuses") or []) if s is not None],
         "url": str(raw.get("url") or ""),
     }

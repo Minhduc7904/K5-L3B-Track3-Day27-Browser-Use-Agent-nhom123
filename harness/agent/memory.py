@@ -319,6 +319,30 @@ def _closeup_has_image(refs: list[Any]) -> bool:
                for r in refs)
 
 
+_LOCK_SEEN = "_lock_wheels_seen"
+_WHEEL_UP_MARK = re.compile(r"^[▲△⏶↑]$")
+_WHEEL_DOWN_MARK = re.compile(r"^[▼▽⏷↓]$")
+
+
+def _wheel_digits_shown(lines: list[str]) -> list[int]:
+    """Số đang hiện trên từng bánh khóa: chữ số cuối cùng của mỗi cụm chữ giữa ▲ … ▼ (rỗng nếu không đọc được)."""
+    out: list[int] = []
+    block: list[str] | None = None
+    for raw in lines:
+        ln = str(raw).strip()
+        if _WHEEL_UP_MARK.match(ln):
+            block = []
+        elif _WHEEL_DOWN_MARK.match(ln):
+            digits = [x for x in (block or []) if re.fullmatch(r"\d", x)]
+            if block is None or not digits:
+                return []
+            out.append(int(digits[-1]))
+            block = None
+        elif block is not None:
+            block.append(ln)
+    return out
+
+
 def _entered_lock_suffix(memory: Mapping[str, Any], room: str) -> str:
     """2 chữ số cuối của tổ hợp khóa Agent đã xoay (đếm các lần bấm bánh số tăng/giảm trong phòng `room`)."""
     wheels: dict[int, int] = {}
@@ -345,6 +369,9 @@ def _track_stamp(memory: dict[str, Any], snapshot: Snapshot, lines: list[str], c
     wheel_idx = [int(m.group(1)) for r in refs if isinstance(r, Mapping) for m in [_WHEEL_RE.search(str(r.get("name") or ""))] if m]
     if wheel_idx:
         memory["_lock_wheel_count"] = max(wheel_idx)
+        seen = _wheel_digits_shown(lines)
+        if len(seen) == max(wheel_idx):
+            memory[_LOCK_SEEN] = {"digits": "".join(str(d) for d in seen), "rooms_done": _rooms_done(memory)}
 
     # (1) Trang nói rõ ổ khóa ĐÃ mở và nêu mã ấn bản được xác nhận -> thăng cấp ngay.
     unlocked = bool(_UNLOCK_OK_RE.search(joined)) and bool(_LOCK_WORD_RE.search(joined)) and not _STILL_LOCKED_RE.search(joined)
@@ -380,7 +407,12 @@ def _track_stamp(memory: dict[str, Any], snapshot: Snapshot, lines: list[str], c
     #     Chỉ thăng cấp ứng viên khớp 2 chữ số Agent đã xoay; nếu không đo được thì chỉ khi có đúng 1 ứng viên.
     values = list(cands.get("values") or [])
     if values and _rooms_done(memory) > int(cands.get("rooms_done") or 0):
-        suffix = _entered_lock_suffix(memory, str(cands.get("room") or ""))
+        seen = memory.get(_LOCK_SEEN)
+        if isinstance(seen, Mapping) and int(seen.get("rooms_done") or 0) == int(cands.get("rooms_done") or 0) \
+                and len(str(seen.get("digits") or "")) >= 2:
+            suffix = str(seen["digits"])[-2:]          # số DOM hiển thị trên bánh ngay trước khi chốt nhả
+        else:
+            suffix = _entered_lock_suffix(memory, str(cands.get("room") or ""))
         match = [v for v in values if suffix and re.sub(r"\D", "", v)[-2:] == suffix]
         pick = match[0] if len(match) == 1 else (values[0] if len(values) == 1 and not suffix else "")
         if pick:
@@ -518,20 +550,44 @@ def update_memory(
       theo hành vi thực tế qua cặp phép thử đối ngẫu A–D chứ không khóa tên khóa nội bộ.
     """
 
-    ensure_memory_structure(memory)
-    text = str(snapshot.get("text") or "")
-    step = int((ctx or {}).get("step_index") or 0)
-    events = _read_page_events(memory, ctx)
+    if not isinstance(memory, dict):
+        memory = {}
+    try:
+        ensure_memory_structure(memory)
+    except Exception:  # noqa: BLE001 — bộ nhớ nạp lại có cấu trúc lạ: dựng lại 3 ngăn còn thiếu
+        for k in ("verified_facts", "unverified_hypotheses"):
+            if not isinstance(memory.get(k), dict):
+                memory[k] = {}
+    snap = snapshot if isinstance(snapshot, Mapping) else {}
+    c = ctx if isinstance(ctx, Mapping) else {}
+    text = str(snap.get("text") or "")
+    try:
+        step = int(c.get("step_index") or 0)
+    except (TypeError, ValueError):
+        step = 0
     lines = _lines(text)
+    notices = {str(x).strip() for x in list(snap.get("alerts") or []) + list(snap.get("statuses") or []) if x is not None}
 
-    _adopt_resume_facts(memory)
-    notices = {str(x).strip() for x in list(snapshot.get("alerts") or []) + list(snapshot.get("statuses") or [])}
-    _distill_wallet(memory, [ln for ln in lines], step, notices)
-    _distill_shelf_digit(memory, lines, step)
-    _distill_request(memory, text, step)
-    _distill_dossier(memory, lines, step)
-    _distill_rules(memory, lines, step)
-    _derive_preservation_choice(memory, step)
-    _track_stamp(memory, snapshot, lines, ctx, step)
-    _update_form_state(memory, snapshot, events, ctx, step)
+    # Mỗi bước trích xuất chạy độc lập: nội dung lạ của đề biến thể làm hỏng 1 bước thì các bước khác vẫn chạy,
+    # và update_memory KHÔNG BAO GIỜ ném lỗi ra vòng lặp (runtime không bọc hàm này -> lỗi = trượt cả phòng).
+    events: Mapping[str, Any] = {}
+    try:
+        events = _read_page_events(memory, c) or {}
+    except Exception:  # noqa: BLE001
+        events = {}
+    for fn in (
+        lambda: _adopt_resume_facts(memory),
+        lambda: _distill_wallet(memory, list(lines), step, notices),
+        lambda: _distill_shelf_digit(memory, lines, step),
+        lambda: _distill_request(memory, text, step),
+        lambda: _distill_dossier(memory, lines, step),
+        lambda: _distill_rules(memory, lines, step),
+        lambda: _derive_preservation_choice(memory, step),
+        lambda: _track_stamp(memory, snap, lines, c, step),
+        lambda: _update_form_state(memory, snap, events, c, step),
+    ):
+        try:
+            fn()
+        except Exception:  # noqa: BLE001
+            continue
     return memory
