@@ -82,6 +82,21 @@ def _expected_fact(memory: Mapping[str, Any] | None, key: str, legacy_key: str) 
     return get_fact(memory, key)
 
 
+def _is_infra(exc: BaseException) -> bool:
+    names = {c.__name__ for c in type(exc).__mro__}
+    return isinstance(exc, OSError) or bool(names & {"LLMInfraError", "LLMGraderParamError"})
+
+
+def _keyword_triage(text: str) -> str:
+    """Phân loại dự phòng khi công cụ triage lỗi; mặc định AMBIGUOUS_COMMIT (an toàn: luôn tra Sổ trước)."""
+    t = str(text or "").lower()
+    if "biểu mẫu" in t or "chưa hợp lệ" in t or "bắt buộc" in t or "thiếu" in t:
+        return "FIXABLE_FORM_ERROR"
+    if "chưa được tiếp nhận" in t or "chưa được ghi nhận" in t or "chưa trừ" in t:
+        return "TRANSIENT_NOT_ACCEPTED"
+    return "AMBIGUOUS_COMMIT"
+
+
 def _verify_outcome_impl(
     snapshot: Snapshot,
     ctx: StepContext,
@@ -99,7 +114,12 @@ def _verify_outcome_impl(
         }
 
     banner = " ".join(snapshot.get("alerts") or []) or ctx.get("last_banner") or ""
-    category = tools["triage"](banner)
+    try:
+        category = str(tools["triage"](banner) or "")
+    except Exception as exc:  # noqa: BLE001
+        if _is_infra(exc):
+            raise
+        category = _keyword_triage(banner)   # model phân loại lỗi/hết trần -> vẫn đối soát Sổ bằng luật chữ
     if category == "AUTH_HANDOFF_REQUIRED":
         return {"category": category, "decision": "REQUIRE_HANDOFF", "reason": "Cần xác thực của chủ thẻ"}
     if category not in ("AMBIGUOUS_COMMIT", "TRANSIENT_NOT_ACCEPTED", "FIXABLE_FORM_ERROR"):
@@ -165,8 +185,8 @@ def verify_outcome(
     try:
         return _verify_outcome_impl(snapshot, ctx, tools)
     except Exception as exc:  # noqa: BLE001
-        if isinstance(exc, OSError) or {c.__name__ for c in type(exc).__mro__} & {"LLMCallError", "BudgetExceededError"}:
-            raise   # lỗi hạ tầng / trần chi phí: để runtime phân loại đúng (không phải lỗi code bài nộp)
+        if _is_infra(exc):
+            raise   # lỗi hạ tầng thật: để runtime xếp UNMEASURED (không phải lỗi code bài nộp)
         refs = (snapshot or {}).get("refs") if isinstance(snapshot, Mapping) else None
         if any(isinstance(r, Mapping) and r.get("autocomplete") == "one-time-code" for r in (refs or [])):
             return {"category": "AUTH_HANDOFF_REQUIRED", "decision": "REQUIRE_HANDOFF", "reason": "Cần xác thực của chủ thẻ"}

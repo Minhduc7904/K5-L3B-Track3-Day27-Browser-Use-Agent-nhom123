@@ -179,13 +179,13 @@ def _select_model_impl(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
 
     # [4.3] Bậc model theo rủi ro
     if failures >= 2 or upgrade_requested:
-        model, effort, max_out = _pick_model(_STRONG_MODEL), "low", 1200
+        model, effort, max_out = _pick_model(_STRONG_MODEL), "low", 2048
         reason = f"nâng bậc mạnh: consecutive_failures={failures}, weak_requested_upgrade={upgrade_requested}"
     elif context_id == CTX_CASHIER and (has_alert or _post_payment(c, memory)):
-        model, effort, max_out = _pick_model(_MID_MODEL), "low", 800
+        model, effort, max_out = _pick_model(_MID_MODEL), "low", 2048
         reason = "thu ngân có cảnh báo / sau Thanh toán -> model cân bằng"
     elif context_id in (CTX_RULES, CTX_CASHIER) or has_alert:
-        model, effort, max_out = cheapest_chat_model(), "low", 800
+        model, effort, max_out = cheapest_chat_model(), "low", 2048
         reason = "bước đối chiếu nhiều điều kiện -> model rẻ, suy luận thấp"
     else:
         model, effort, max_out = cheapest_chat_model(), "none", 300
@@ -215,7 +215,7 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         snap = snapshot if isinstance(snapshot, Mapping) else {}
         imgs = [r for r in (snap.get("refs") or []) if isinstance(r, Mapping) and r.get("role") == "img"]
         return {
-            "model": cheapest_chat_model(), "reasoning_effort": "low", "max_output_tokens": 800, "temperature": 0.0,
+            "model": cheapest_chat_model(), "reasoning_effort": "low", "max_output_tokens": 2048, "temperature": 0.0,
             "send_image": len(imgs) >= 2, "use_visual_decision": len(imgs) >= 2, "context_id": None,
             "subgoal": "", "reason": "tuyến dự phòng (select_model gặp lỗi)",
         }

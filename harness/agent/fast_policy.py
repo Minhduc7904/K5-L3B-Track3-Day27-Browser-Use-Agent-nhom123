@@ -798,6 +798,13 @@ def _repeated(ctx: Mapping[str, Any], st: dict[str, Any], act: Mapping[str, Any]
     key = json.dumps([act.get(k) or "" for k in ("type", "name", "region", "value", "code")]
                      + [len([x for x in log if x.get("ok")]), int(ctx.get("submit_count") or 0)], ensure_ascii=False)
     st["sent"][key] = st["sent"].get(key, 0) + 1
+    # Trần tuyệt đối mỗi phòng (không phụ thuộc số thao tác thành công): hành động "thành công nhưng vô tác dụng"
+    # lặp mãi (vd. điền đi điền lại 1 ô) -> nhường LLM. Nấc bánh khóa được lặp hợp lệ nên bỏ qua.
+    if not re.match(r"^Bánh số \d+: (?:tăng|giảm)$", str(act.get("name") or "")):
+        total = json.dumps(["ALL"] + [act.get(k) or "" for k in ("type", "name", "region", "value", "code")], ensure_ascii=False)
+        st["sent"][total] = st["sent"].get(total, 0) + 1
+        if st["sent"][total] > 6:
+            return True
     return st["sent"][key] > limit
 
 

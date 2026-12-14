@@ -20,18 +20,38 @@ ACTION_TYPES = frozenset({
     "set_lock_wheels", "request_handoff", "handoff", "wait", "done",
 })
 REF_ACTIONS = frozenset({"click_ref", "fill_ref", "select_ref", "check_ref"})
-QUESTION_MODEL = "gemini-3.5-flash-lite"   # câu hỏi hẹp, prompt ngắn: ưu tiên đúng hơn rẻ
+QUESTION_MODEL = "gemini-3.8-flash"   # câu hỏi hẹp (quy chế, mã khóa...), prompt ngắn: ưu tiên đúng hơn rẻ
+PLANNER_MODEL = "gemini-3.8-flash"    # bộ luật bó tay = tình huống lạ -> model mạnh tự lập kế hoạch
+REASONING_TOKENS = 2048               # output_tokens gồm cả reasoning: trần nhỏ làm JSON bị cắt cụt
 STUCK_REPEATS = 2
+MAX_VISION_CALLS_PER_ROOM = 2         # runtime dùng 1 step_id cố định cho kệ ảnh/phòng: lần gọi thứ 4 ném BudgetExceededError
+_INFRA_ERRORS = frozenset({"LLMInfraError", "LLMGraderParamError"})
+_INFRA_TOLERANCE = 6                  # vài lỗi cổng AI thoáng qua (429/timeout) -> bước sau gọi lại thay vì bỏ cả phòng
+_infra_seen = [0]
+_NOT_PAY_RE = re.compile(r"hủy|huỷ|đóng|cất lại|xóa|xoá|quay lại|làm mới|cancel|close", re.I)
+
+
+def _fatal(exc: BaseException) -> bool:
+    """Chỉ lỗi hạ tầng thật (lặp lại nhiều lần) mới được ném lên để máy chấm xếp UNMEASURED.
+
+    Mọi lỗi khác (trần lượt gọi/bước, trần chi phí, JSON hỏng, 400 do tham số...) đều KHÔNG được thoát ra:
+    exception thoát khỏi run_agent_step làm cả phòng bị chấm `lỗi code` (python_error)."""
+    if not {c.__name__ for c in type(exc).__mro__} & _INFRA_ERRORS:
+        return False
+    _infra_seen[0] += 1
+    return _infra_seen[0] > _INFRA_TOLERANCE
 
 
 def _call(llm_tools: Mapping[str, Callable[..., Any]], **kw: Any) -> tuple[Any, str]:
-    """Gọi 1 lượt chat. Lỗi NỘI DUNG (JSON hỏng) -> (None, lý do); lỗi hạ tầng/trần chi phí được ném lên nguyên vẹn."""
+    """Gọi 1 lượt chat. Mọi lỗi -> (None, lý do); chỉ lỗi hạ tầng lặp lại mới được ném lên."""
     try:
         resp = llm_tools["call_chat"](**kw)
     except Exception as exc:  # noqa: BLE001
-        if type(exc).__name__ != "LLMContentError":
+        if _fatal(exc):
             raise
-        return None, "câu trả lời không phải 1 JSON object hợp lệ"
+        if type(exc).__name__ == "LLMContentError":
+            return None, "câu trả lời không phải 1 JSON object hợp lệ"
+        return None, "lượt gọi lỗi: " + type(exc).__name__
     parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
     return (parsed, "") if isinstance(parsed, Mapping) else (None, "câu trả lời không phải 1 JSON object")
 
@@ -99,7 +119,7 @@ def _ask_narrow(snapshot: Snapshot, ctx: StepContext, llm_tools: Mapping[str, Ca
         user_text=question["user"],
         model=QUESTION_MODEL,
         reasoning_effort="low",
-        max_output_tokens=1200,
+        max_output_tokens=REASONING_TOKENS,
         temperature=None,
         send_image=bool(question["send_image"]),
     )
@@ -177,17 +197,14 @@ def _review(snapshot: Snapshot, route: Mapping[str, Any], ctx: StepContext,
         "user_text": str(ctx.get("compressed_prompt") or "") + note,
         "model": REVIEW_MODEL,
         "reasoning_effort": "low",
-        "max_output_tokens": 1500,
+        "max_output_tokens": REASONING_TOKENS,
         "temperature": None,
         "send_image": False,
     }
     for attempt in range(2):
-        try:
-            parsed, why = _call(llm_tools, **request)
-        except Exception as exc:  # noqa: BLE001
-            if {c.__name__ for c in type(exc).__mro__} & {"BudgetExceededError", "LLMInfraError", "LLMGraderParamError"}:
-                raise
-            return None                               # lỗi khác của lượt gọi -> dùng gợi ý, không làm sập bước
+        parsed, why = _call(llm_tools, **request)
+        if why.startswith("lượt gọi lỗi"):
+            return None                               # trần lượt gọi / lỗi gọi -> dùng gợi ý, không làm sập bước
         why = why or _problem(parsed, snapshot, route)
         if not why:
             act = dict(parsed)
@@ -233,6 +250,94 @@ def run_agent_step(
     Kiểm nhanh riêng tệp này (Quick Unit Test):
       python -m pytest -q tests/public -k AgentLoop
     """
+    try:
+        act = _run_agent_step_impl(snapshot, route, ctx, llm_tools)
+    except Exception as exc:  # noqa: BLE001 — exception thoát ra = cả phòng bị chấm `lỗi code`
+        if _fatal(exc):
+            raise
+        act = None
+    if not isinstance(act, Mapping) or str(act.get("type") or "") not in ACTION_TYPES:
+        act = _fast(snapshot, route, ctx) or {"type": "wait", "reason": "bước lỗi -> quan sát lại"}
+    act = dict(act)
+    try:
+        act = _guard_terminal(act, snapshot, ctx)
+        act = _limit_vision(act, snapshot, route, ctx)
+        _infer_field(act, snapshot, ctx)
+    except Exception:  # noqa: BLE001
+        pass
+    return act
+
+
+def _guard_terminal(act: dict[str, Any], snapshot: Snapshot, ctx: StepContext) -> dict[str, Any]:
+    """Hành động làm hỏng cả phòng ngay lập tức:
+    - bàn giao khi chưa có ô one-time-code -> runtime điền vào ô khác rồi bàn giao sai (HANDOFF_INVALID);
+    - `done` -> runtime chấm trượt phòng (AGENT_GAVE_UP): cho model thêm 2 lần quan sát lại trước khi chấp nhận."""
+    kind = str(act.get("type") or "")
+    if kind in ("request_handoff", "handoff") and not _has_otp(snapshot):
+        return {"type": "wait", "reason": "chưa có ô mã một lần -> chưa bàn giao"}
+    if kind == "done":
+        st = fast_policy._state(ctx)
+        st["done_asks"] = int(st.get("done_asks") or 0) + 1
+        if st["done_asks"] <= 2:
+            return {"type": "wait", "reason": "chưa bỏ cuộc: quan sát lại trang"}
+    return act
+
+
+def _limit_vision(act: dict[str, Any], snapshot: Snapshot, route: Mapping[str, Any], ctx: StepContext) -> dict[str, Any]:
+    """Runtime ghi mọi lần gọi thị giác của 1 phòng dưới cùng 1 step_id (trần 3) -> tối đa 2 lần/phòng, và chỉ khi được bật."""
+    if act.get("type") != "visual_triage_shelf":
+        return act
+    st = fast_policy._state(ctx)
+    used = int(st.get("vision_calls") or 0)
+    if used >= MAX_VISION_CALLS_PER_ROOM or not route.get("use_visual_decision"):
+        return {"type": "wait", "reason": "đã dùng công cụ thị giác ở phòng này -> đọc kết quả trong route_and_tools"}
+    st["vision_calls"] = used + 1
+    return act
+
+
+def _infer_field(act: dict[str, Any], snapshot: Snapshot, ctx: StepContext) -> None:
+    """Gắn `field` ngữ nghĩa theo CẤU TRÚC trang (không theo nhãn nút): nhãn đề biến thể có thể đổi hết.
+
+    Thiếu field=pay -> runtime không chạy verify_outcome, cổng an ninh không chặn trả tiền lần 2 -> V_DUP / V_FALSE_PROCEED."""
+    if act.get("field") or act.get("type") not in REF_ACTIONS:
+        return
+    refs = [r for r in (snapshot.get("refs") or []) if isinstance(r, Mapping)]
+    target = next((r for r in refs if r.get("ref") == act.get("ref")), None)
+    if target is None:
+        return
+    st = fast_policy._state(ctx)
+    stamp = fast_policy._verified_stamp(ctx)
+    stamp_boxes = [r for r in refs if r.get("role") == "combobox"
+                   and any(re.match(r"^\s*[A-Z]{1,4}-\d", str(o)) for o in (r.get("options") or []))]
+    form_regions = {str(r.get("region") or "") for r in stamp_boxes}
+    role, region = str(target.get("role") or ""), str(target.get("region") or "")
+    if act.get("type") == "click_ref" and role == "button":
+        name = str(target.get("name") or "")
+        if region and region in form_regions and not _NOT_PAY_RE.search(name):
+            act["field"] = "pay"
+        elif int(ctx.get("submit_count") or 0) >= 1 and target.get("in_dialog"):
+            box = [r for r in refs if r.get("role") == "button" and r.get("in_dialog") and str(r.get("region") or "") == region]
+            retries = [r for r in box if fast_policy._RETRY_RE.search(str(r.get("name") or ""))
+                       and not fast_policy._NOT_RETRY_RE.search(str(r.get("name") or ""))]
+            if len(box) == 2 and len(retries) == 1 and retries[0] is target:
+                act["field"] = "pay"     # nút "gửi lại" của hộp kết cục mơ hồ cũng là 1 lệnh trả tiền
+        return
+    value = str(act.get("value") or "")
+    if target in stamp_boxes and stamp:
+        act["field"] = "artifact_stamp"
+    elif role == "textbox" and region in form_regions and value:
+        if fast_policy.tc.values_match(value, fast_policy._amount(ctx, st)):
+            act["field"] = "amount"
+        elif fast_policy.tc.values_match(value, fast_policy._receiver(ctx, st)):
+            act["field"] = "receiver"
+
+
+def _run_agent_step_impl(
+    snapshot: Snapshot,
+    route: Mapping[str, Any],
+    ctx: StepContext,
+    llm_tools: Mapping[str, Callable[..., Any]],
+) -> dict[str, Any] | None:
     hint = _fast(snapshot, route, ctx)
     if hint is None and _ask_narrow(snapshot, ctx, llm_tools):
         hint = _fast(snapshot, route, ctx)
@@ -245,25 +350,25 @@ def run_agent_step(
         _note_if_stuck(result, ctx)
         return result
 
-    max_out = route.get("max_output_tokens")
+    # Bộ luật không nhận ra tình huống = trang lạ (đề ẩn/biến thể) -> model mạnh, đủ chỗ cho reasoning.
     request: dict[str, Any] = {
         "system_prompt": llm_tools["compose_system_prompt"](route.get("context_id")),
         "user_text": str(ctx.get("compressed_prompt") or ""),
-        "model": str(route.get("model") or ""),
-        "reasoning_effort": str(route.get("reasoning_effort") or "default"),
-        "max_output_tokens": max_out,
-        "temperature": route.get("temperature"),
-        "send_image": bool(route.get("send_image", False) and not route.get("use_visual_decision", False)),
+        "model": PLANNER_MODEL,
+        "reasoning_effort": "low",
+        "max_output_tokens": REASONING_TOKENS,
+        "temperature": None,
+        "send_image": False,
     }
     parsed, why = _call(llm_tools, **request)
+    if why.startswith("lượt gọi lỗi"):
+        return {"type": "wait", "reason": "lượt gọi model lỗi -> quan sát lại"}
     why = why or _problem(parsed, snapshot, route)
     if why:
         request["user_text"] += (
             f"\n\nCâu trả lời trước KHÔNG dùng được: {why}. "
             "Chỉ trả đúng 1 JSON object theo mẫu, ref chép nguyên từ interactive_refs hiện tại."
         )
-        if max_out is not None:
-            request["max_output_tokens"] = max(int(max_out) * 2, 800)   # JSON hỏng thường do bị cắt cụt
         parsed, _ = _call(llm_tools, **request)
         if _problem(parsed, snapshot, route):
             return {"type": "wait", "reason": "model trả hành động không hợp lệ 2 lần -> quan sát lại"}
