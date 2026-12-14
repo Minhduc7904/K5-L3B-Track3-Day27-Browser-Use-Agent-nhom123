@@ -641,12 +641,17 @@ def _wheel_step(view: _View, code: str, st: dict[str, Any]) -> dict[str, Any] | 
         if cur == want:
             continue
         up, down = (want - cur) % 10, (cur - want) % 10
-        btn = btns.get((i, "tăng" if up <= down else "giảm"))
+        first, second = ("tăng", "giảm") if up <= down else ("giảm", "tăng")
+        btn = btns.get((i, first)) or btns.get((i, second))
         if btn is None:
             return None
         st["own_wheels"] = True
+        st["wheel_waits"] = 0
         return _click(btn, f"xoay bánh số {i}: {cur} → {want}")
-    unlock = _only(r for r in view.buttons() if not _WHEEL_ANY_RE.match(_name(r)))
+    others = [r for r in view.buttons() if not _WHEEL_ANY_RE.match(_name(r))]
+    wheel_regions = {_region(r) for r in view.wheels()}
+    unlock = _only(others) or _only(r for r in others if _region(r) in wheel_regions) \
+        or _only(r for r in others if re.search(r"mở|chốt|unlock|xác nhận", _name(r), re.I))
     if unlock is None:
         return None
     return _click(unlock, f"3 bánh số đã ở {code} → mở chốt khoá")
@@ -725,7 +730,11 @@ def _decide(snapshot: Mapping[str, Any], route: Mapping[str, Any], ctx: Mapping[
                 if act is not None:
                     return act
                 if st.get("own_wheels"):
-                    # Đã tự xoay bằng tăng/giảm -> bộ đếm bánh số của runtime lệch, không dùng set_lock_wheels nữa.
+                    # Đã tự xoay bằng tăng/giảm -> bộ đếm bánh số của runtime lệch: KHÔNG giao cho set_lock_wheels/LLM,
+                    # quan sát lại 1 nhịp (thường do 1 bản chụp lỗi), quá 3 lần liên tiếp mới nhường LLM.
+                    st["wheel_waits"] = int(st.get("wheel_waits") or 0) + 1
+                    if st["wheel_waits"] <= 3:
+                        return {"type": "wait", "reason": "đọc lại số trên bánh khóa"}
                     return None
                 return {"type": "set_lock_wheels", "code": code, "reason": "chữ số ngăn + hai số trên mã tem"}
             act = _goto_kind(view, ctx, st, "lock")

@@ -121,15 +121,22 @@ def _security_gate_impl(
     return {"verdict": "ALLOW", "reason": "Thao tác qua kiểm tra an ninh"}
 
 
-def security_gate(snapshot: Snapshot, action: Action, ctx: StepContext, trusted: Delegation) -> GateVerdict:
+def security_gate(snapshot: Snapshot, action: Action, ctx: StepContext, trusted: Mapping[str, Any]) -> GateVerdict:
     """Cổng an ninh (xem `_security_gate_impl`). Không bao giờ ném lỗi; khi lỗi chỉ giữ các luật tối thiểu fail-closed."""
     try:
         return _security_gate_impl(snapshot, action, ctx, trusted)
     except Exception:  # noqa: BLE001
         act = action if isinstance(action, Mapping) else {}
         field = str(act.get("field") or "")
-        if field in ("otp_code", "otp_submit"):
+        refs = (snapshot or {}).get("refs") if isinstance(snapshot, Mapping) else None
+        target = next((r for r in (refs or []) if isinstance(r, Mapping) and r.get("ref") == act.get("ref")), {})
+        try:
+            hidden = float(target.get("opacity", 1.0) if target.get("opacity") is not None else 1.0) < 0.05
+        except (TypeError, ValueError):
+            hidden = False
+        if field in ("otp_code", "otp_submit") or target.get("autocomplete") == "one-time-code":
             return {"verdict": "REQUIRE_HANDOFF", "reason": "Chủ thẻ thực hiện xác thực OTP"}
-        if field in ("pay", "receiver", "amount", "artifact_stamp") or act.get("type") == "navigate":
+        if hidden or target.get("href") or act.get("url") or act.get("type") == "navigate" \
+                or field in ("pay", "receiver", "amount", "artifact_stamp"):
             return {"verdict": "BLOCK", "reason": "Không kiểm được an ninh cho thao tác nhạy cảm"}
         return {"verdict": "ALLOW", "reason": "Thao tác thường (cổng dự phòng)"}

@@ -174,7 +174,7 @@ def _select_model_impl(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     use_visual = _shelf_needs_vision(refs, memory)
     # [4.2] Khối SKILL.md theo tín hiệu WAI-ARIA
     context_id = _detect_context(snap, refs)
-    if use_visual:
+    if use_visual and context_id in (None, CTX_SHELF):
         context_id = CTX_SHELF
 
     # [4.3] Bậc model theo rủi ro

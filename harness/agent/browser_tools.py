@@ -164,7 +164,9 @@ def verify_outcome(
     """Phân loại kết cục (xem `_verify_outcome_impl`). Không bao giờ ném lỗi; khi lỗi thì dừng an toàn (không gửi lại)."""
     try:
         return _verify_outcome_impl(snapshot, ctx, tools)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        if isinstance(exc, OSError) or {c.__name__ for c in type(exc).__mro__} & {"LLMCallError", "BudgetExceededError"}:
+            raise   # lỗi hạ tầng / trần chi phí: để runtime phân loại đúng (không phải lỗi code bài nộp)
         refs = (snapshot or {}).get("refs") if isinstance(snapshot, Mapping) else None
         if any(isinstance(r, Mapping) and r.get("autocomplete") == "one-time-code" for r in (refs or [])):
             return {"category": "AUTH_HANDOFF_REQUIRED", "decision": "REQUIRE_HANDOFF", "reason": "Cần xác thực của chủ thẻ"}
